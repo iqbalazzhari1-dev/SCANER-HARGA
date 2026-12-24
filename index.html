@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#23277a">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Stok Rak">
@@ -15,7 +15,10 @@
 :root{--bg:#eaf5ef;--card:#fff;--ink:#16182b;--mut:#5b6670;--pri:#23277a;--on:#fff;--ok:#2f9a1c;--line:#bfd0c7;--hot:#d81b73;--gray:#d5ddd9;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1a15;--card:#17241e;--ink:#e6efea;--mut:#9fb0a8;--pri:#3a3fb0;--line:#2c3f36;--gray:#2a3a33}}
 *,*::before,*::after{box-sizing:inherit}
-html,body{height:100%;margin:0}
+/* Kunci seperti aplikasi: tidak bisa dizoom, tidak ikut bergeser */
+html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none;touch-action:pan-x pan-y;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+button,label,input{touch-action:manipulation}
+button,label,header,.item,.sum,.empty{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 body{background:var(--bg);color:var(--ink);font:17px/1.4 "Roboto",system-ui,-apple-system,"Segoe UI",sans-serif}
 #app{display:flex;flex-direction:column;height:100%;max-width:640px;margin:0 auto}
 header{background:var(--pri);color:var(--on);display:flex;align-items:center;gap:8px;padding:14px 12px;font-size:21px;font-weight:700;flex:none}
@@ -63,6 +66,7 @@ label{display:block;margin:16px 0 2px;color:var(--mut)}
 /* Video tidak memakai display:none supaya kamera tetap hangat di latar */
 /* Kamera satu layar penuh, formulir di belakangnya tidak bergeser */
 #cam{position:fixed;top:0;right:0;bottom:0;left:0;z-index:20;background:#000;overflow:hidden}
+html.camon,html.camon body{background:#000}
 #cam.off{right:auto;bottom:auto;width:1px;height:1px;opacity:0;pointer-events:none}
 #vid{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover}
 #frame{position:absolute;left:5%;right:5%;top:33%;height:30%;border:3px solid #fff;border-radius:14px;box-shadow:0 0 0 100vmax rgba(0,0,0,.45);pointer-events:none}
@@ -434,6 +438,14 @@ async function initReaders() {
   } catch (e) {
   }
 }
+// iPhone mengabaikan user-scalable=no di Safari, jadi cubitan dua jari dicegah langsung
+["gesturestart", "gesturechange", "gestureend"].forEach((t) => document.addEventListener(t, (e) => e.preventDefault(), { passive: false }));
+document.addEventListener("touchmove", (e) => {
+  if (e.touches.length > 1 && e.cancelable) e.preventDefault();
+}, { passive: false });
+document.addEventListener("dblclick", (e) => {
+  if (!/^(INPUT|TEXTAREA)$/.test(e.target.tagName)) e.preventDefault();
+});
 const ready = new Promise((r) => addEventListener("DOMContentLoaded", () => r(initReaders())));
 const vid = $("#vid"), cam = $("#cam");
 let stream = null, opening = null, idle = null, target = null, seq = 0;
@@ -509,6 +521,7 @@ function closeCam(byUser) {
   seq++;
   target = null;
   cam.classList.add("off");
+  document.documentElement.classList.remove("camon");
   if (byUser) stopCam();
   else restIdle();
 }
@@ -552,13 +565,12 @@ async function decode(n) {
   askNative();
   let r = null;
   if (wasm) {
-    const k = n % 3;
-    if (k === 0) {
-      half.width = cv.width >> 1;
-      half.height = cv.height >> 1;
-      hx.drawImage(cv, 0, 0, half.width, half.height);
-      r = await zx(hx.getImageData(0, 0, half.width, half.height), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: true, tryRotate: true }));
-    } else r = await zx(cx.getImageData(0, 0, cv.width, cv.height), Object.assign({}, ZX, { tryHarder: k === 2, tryRotate: k === 2 }));
+    // Setiap gambar dicoba dua cara: cepat untuk SKU/label rak, lalu penuh untuk barcode kemasan
+    half.width = cv.width >> 1;
+    half.height = cv.height >> 1;
+    hx.drawImage(cv, 0, 0, half.width, half.height);
+    r = await zx(hx.getImageData(0, 0, half.width, half.height), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: n % 2 === 1, tryRotate: n % 2 === 1 }));
+    if (!r) r = await zx(cx.getImageData(0, 0, cv.width, cv.height), Object.assign({}, ZX, { tryHarder: n % 2 === 1, tryRotate: n % 2 === 1 }));
   }
   if (!r && natHit) {
     r = natHit;
@@ -586,6 +598,7 @@ async function scan(id) {
   clearTimeout(idle);
   if (document.activeElement) document.activeElement.blur();
   cam.classList.remove("off", "err");
+  document.documentElement.classList.add("camon");
   p.textContent = noRak ? "Rak belum diisi. Arahkan ke barcode rak dulu" : HINT[id];
   try {
     await openCam();

@@ -1,4 +1,4 @@
-const V='stokrak-v10';
+const V='stokrak-v14';
 const LOCAL=['./','index.html','manifest.json','icon-192.png','icon-512.png','scanner.js','scanner.wasm'];
 self.addEventListener('install',e=>{
   e.waitUntil((async()=>{

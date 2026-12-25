@@ -119,6 +119,7 @@ html.camon,html.camon body{background:#000}
 <label for="p-name">Nama (ID perangkat) :</label>
 <div class="fld"><input id="p-name" autocomplete="off" placeholder="Ex : GK4006"></div>
 <p class="hint">Nama ini ditambahkan di awal nama file TXT. Isi file hanya berisi hasil scan.</p>
+<p class="hint" id="ver">Versi 22</p>
 <div class="list"></div>
 <div class="foot"><button class="up" id="p-save">SIMPAN</button></div>
 </section>
@@ -199,7 +200,10 @@ function show(v) {
     $("#r-shelf").value = S.rec.shelf || "";
     render("rec");
   }
-  if (v === "set") $("#p-name").value = S.name || "";
+  if (v === "set") {
+    $("#p-name").value = S.name || "";
+    $("#ver").textContent = "Versi 22" + (reads ? ", rata-rata " + Math.round(perFrame) + " ms per gambar" : "");
+  }
   if (v === "stock" || v === "rec") prewarm();
   else stopCam();
 }
@@ -460,7 +464,7 @@ function restIdle() {
   clearTimeout(idle);
   idle = setTimeout(() => {
     if (!target) stopCam();
-  }, 3e4);
+  }, 6e4);
 }
 // Android berkamera banyak (Samsung dll): pastikan yang dipakai kamera belakang utama, bukan lensa lebar/makro yang sulit fokus.
 // Dipilih otomatis sekali, lalu diingat. iPhone tidak terpengaruh.
@@ -515,7 +519,7 @@ function openCam() {
       const c = tr.getCapabilities ? tr.getCapabilities() : {};
       const adv = [];
       if (c.focusMode && c.focusMode.includes("continuous")) adv.push({ focusMode: "continuous" });
-      if (c.zoom && c.zoom.max >= 1.5 && c.zoom.min <= 1.5) adv.push({ zoom: 1.5 });
+      if (c.zoom && c.zoom.max >= 2 && c.zoom.min <= 2) adv.push({ zoom: 2 });
       if (adv.length) tr.applyConstraints({ advanced: adv }).catch(() => {
       });
     } catch (e) {
@@ -626,7 +630,6 @@ function grab() {
   cv.height = Math.round(hh * s);
   cx.drawImage(vid, x, y, w, hh, 0, 0, cv.width, cv.height);
 }
-const half = document.createElement("canvas"), hx = half.getContext("2d", { willReadFrequently: true });
 // Android: pembaca bawaan (sering lambat) jalan di samping, tidak ditunggu. Siapa yang lebih dulu membaca, itu yang dipakai.
 let natAt = 0, natBusy = false, natHit = null;
 function askNative() {
@@ -643,9 +646,17 @@ function askNative() {
     natBusy = false;
   });
 }
-let cost = 0, slow = false;
+let cost = 0, slow = false, lastT = 0, reads = 0, perFrame = 0;
 // Pertajam barcode yang masih buram: garis dirata-ratakan ke bawah (bintik hilang), lalu tepinya dipertegas.
 // Hasilnya bisa dibaca sebelum kamera selesai fokus.
+function halve(im) {
+  const w = im.width >> 1, h = im.height >> 1, W = im.width, s = new Uint32Array(im.data.buffer), out = new ImageData(w, h), o = new Uint32Array(out.data.buffer);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+    const a = 2 * y * W + 2 * x, g = (s[a] >> 8 & 255) + (s[a + 1] >> 8 & 255) + (s[a + W] >> 8 & 255) + (s[a + W + 1] >> 8 & 255) >> 2;
+    o[i] = 4278190080 | g << 16 | g << 8 | g;
+  }
+  return out;
+}
 function sharpen(im) {
   const w = im.width, h = im.height, V = 17, d = im.data, out = new ImageData(w, h), o32 = new Uint32Array(out.data.buffer);
   const gray = new Uint8Array(w * h), sum = new Int32Array(w), t = new Float32Array(w);
@@ -667,24 +678,27 @@ function sharpen(im) {
 async function decode(n) {
   let r = null;
   const t0 = performance.now();
+  if (lastT && t0 - lastT < 1e3) {
+    perFrame = reads ? perFrame * 0.9 + (t0 - lastT) * 0.1 : t0 - lastT;
+    reads++;
+  }
+  lastT = t0;
   if (wasm) {
     const hard = (slow ? n >> 1 : n) % 2 === 1;
     // 1. Jalur garis merah saja, resolusi penuh: paling ringan, semua jenis barcode
-    const y = Math.round(cv.height * 0.33), h2 = Math.round(cv.height * 0.34);
-    const mid = cx.getImageData(0, y, cv.width, h2);
+    // Piksel diambil dari kamera satu kali saja per gambar (mengambilnya berulang itu yang berat di iPhone)
+    const W = cv.width, H = cv.height, all = cx.getImageData(0, 0, W, H);
+    const y = Math.round(H * 0.33), h2 = Math.round(H * 0.34);
+    const mid = new ImageData(all.data.slice(y * W * 4, (y + h2) * W * 4), W, h2);
     r = await zx(mid, Object.assign({}, ZX, { tryHarder: false, tryRotate: false }));
+    // 2. Dipertajam seluruh kotak, supaya barcode yang tidak pas di garis merah pun langsung terbaca
     if (!r) {
-      r = await zx(sharpen(mid), Object.assign({}, ZX, { formats: ["Code128", "Code39", "EAN-13", "EAN-8", "UPC-A", "UPC-E"], tryHarder: true, tryRotate: false }));
+      r = await zx(sharpen(slow && n % 2 === 0 ? mid : all), Object.assign({}, ZX, { formats: ["Code128", "Code39", "EAN-13", "EAN-8", "UPC-A", "UPC-E"], tryHarder: true, tryRotate: false }));
       if (r) r.soft = true;
     }
-    // 2. Belum ketemu: seluruh kotak. HP lambat mengerjakan bergantian supaya gambar berikutnya tidak tertunda
-    if (!r && (!slow || n % 2 === 0)) {
-      half.width = cv.width >> 1;
-      half.height = cv.height >> 1;
-      hx.drawImage(cv, 0, 0, half.width, half.height);
-      r = await zx(hx.getImageData(0, 0, half.width, half.height), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: hard, tryRotate: hard }));
-    }
-    if (!r && (!slow || n % 2 === 1)) r = await zx(cx.getImageData(0, 0, cv.width, cv.height), Object.assign({}, ZX, { tryHarder: hard, tryRotate: hard }));
+    // 3. Belum ketemu: gambar asli. HP lambat mengerjakan bergantian supaya gambar berikutnya tidak tertunda
+    if (!r && (!slow || n % 2 === 0)) r = await zx(halve(all), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: hard, tryRotate: hard }));
+    if (!r && (!slow || n % 2 === 1)) r = await zx(all, Object.assign({}, ZX, { tryHarder: hard, tryRotate: hard }));
     if (!r) {
       cost = cost * 0.7 + (performance.now() - t0) * 0.3;
       slow = cost > (slow ? 18 : 40);
@@ -736,6 +750,7 @@ async function scan(id) {
   });
   let n = 0, last = "", same = 0, soft = false;
   natHit = null;
+  lastT = 0;
   while (me === seq) {
     if (vid.readyState >= 2 && vid.videoWidth) {
       let r = null;
@@ -817,8 +832,27 @@ $("#cam-in").onchange = async (e) => {
   closeCam();
   deliver(id, t.trim());
 };
-if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {
-}));
+if ("serviceWorker" in navigator) {
+  const had = !!navigator.serviceWorker.controller;
+  let fresh = false;
+  const renew = () => {
+    if (fresh && view === "menu") location.reload();
+  };
+  // Ada versi baru: muat ulang sekali, hanya saat di Menu supaya pekerjaan tidak terganggu
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!had || fresh) return;
+    fresh = true;
+    renew();
+  });
+  $("#back").addEventListener("click", renew);
+  addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((g) => {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) g.update().catch(() => {
+      });
+    });
+  }).catch(() => {
+  }));
+}
 </script>
 </body>
 </html>

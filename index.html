@@ -644,6 +644,26 @@ function askNative() {
   });
 }
 let cost = 0, slow = false;
+// Pertajam barcode yang masih buram: garis dirata-ratakan ke bawah (bintik hilang), lalu tepinya dipertegas.
+// Hasilnya bisa dibaca sebelum kamera selesai fokus.
+function sharpen(im) {
+  const w = im.width, h = im.height, V = 17, d = im.data, out = new ImageData(w, h), o32 = new Uint32Array(out.data.buffer);
+  const gray = new Uint8Array(w * h), sum = new Int32Array(w), t = new Float32Array(w);
+  for (let i = 0, j = 0; i < gray.length; i++, j += 4) gray[i] = d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29 >> 8;
+  for (let y = 0; y < h; y++) {
+    const o = y * w, n = Math.min(V, y + 1);
+    for (let x = 0; x < w; x++) {
+      sum[x] += gray[o + x] - (y >= V ? gray[o - V * w + x] : 0);
+      t[x] = sum[x] / n;
+    }
+    for (let x = 0; x < w; x++) {
+      let v = t[x] + 0.7 * (2 * t[x] - t[x < 2 ? 0 : x - 2] - t[x + 2 >= w ? w - 1 : x + 2]);
+      v = v < 0 ? 0 : v > 255 ? 255 : v | 0;
+      o32[o + x] = 4278190080 | v << 16 | v << 8 | v;
+    }
+  }
+  return out;
+}
 async function decode(n) {
   let r = null;
   const t0 = performance.now();
@@ -651,7 +671,12 @@ async function decode(n) {
     const hard = (slow ? n >> 1 : n) % 2 === 1;
     // 1. Jalur garis merah saja, resolusi penuh: paling ringan, semua jenis barcode
     const y = Math.round(cv.height * 0.33), h2 = Math.round(cv.height * 0.34);
-    r = await zx(cx.getImageData(0, y, cv.width, h2), Object.assign({}, ZX, { tryHarder: false, tryRotate: false }));
+    const mid = cx.getImageData(0, y, cv.width, h2);
+    r = await zx(mid, Object.assign({}, ZX, { tryHarder: false, tryRotate: false }));
+    if (!r) {
+      r = await zx(sharpen(mid), Object.assign({}, ZX, { formats: ["Code128", "Code39", "EAN-13", "EAN-8", "UPC-A", "UPC-E"], tryHarder: true, tryRotate: false }));
+      if (r) r.soft = true;
+    }
     // 2. Belum ketemu: seluruh kotak. HP lambat mengerjakan bergantian supaya gambar berikutnya tidak tertunda
     if (!r && (!slow || n % 2 === 0)) {
       half.width = cv.width >> 1;
@@ -709,7 +734,7 @@ async function scan(id) {
   }
   vid.play().catch(() => {
   });
-  let n = 0, last = "", same = 0;
+  let n = 0, last = "", same = 0, soft = false;
   natHit = null;
   while (me === seq) {
     if (vid.readyState >= 2 && vid.videoWidth) {
@@ -722,9 +747,11 @@ async function scan(id) {
       if (me !== seq) return;
       const v = r && r.text ? r.text.trim() : "";
       if (v) {
+        soft = !!r.soft || v === last && soft;
         same = v === last ? same + 1 : 1;
         last = v;
-        if (same >= need(r.format)) {
+        // barcode kemasan dari gambar buram: satu kali baca tambahan supaya tetap akurat
+        if (same >= need(r.format) + (soft && /^(ean|upc)/i.test(r.format) ? 1 : 0)) {
           closeCam();
           deliver(id, v);
           return;

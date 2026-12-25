@@ -67,7 +67,7 @@ label{display:block;margin:16px 0 2px;color:var(--mut)}
 /* Kamera satu layar penuh, formulir di belakangnya tidak bergeser */
 #cam{position:fixed;top:0;right:0;bottom:0;left:0;z-index:20;background:#000;overflow:hidden}
 html.camon,html.camon body{background:#000}
-#cam.off{right:auto;bottom:auto;width:1px;height:1px;opacity:0;pointer-events:none}
+#cam.off{z-index:-1;opacity:0;pointer-events:none}
 #vid{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover}
 #frame{position:absolute;left:5%;right:5%;top:33%;height:30%;border:3px solid #fff;border-radius:14px;box-shadow:0 0 0 100vmax rgba(0,0,0,.45);pointer-events:none}
 #frame::after{content:"";position:absolute;left:5%;right:5%;top:50%;height:2px;margin-top:-1px;background:#ff3b30}
@@ -462,12 +462,40 @@ function restIdle() {
     if (!target) stopCam();
   }, 3e4);
 }
+// Android berkamera banyak (Samsung dll): pastikan yang dipakai kamera belakang utama, bukan lensa lebar/makro yang sulit fokus.
+// Dipilih otomatis sekali, lalu diingat. iPhone tidak terpengaruh.
+async function useMain(s, size) {
+  try {
+    const rear = (await navigator.mediaDevices.enumerateDevices()).map((d) => ({ id: d.deviceId, m: d.kind === "videoinput" && /camera2? (\d+), facing back/i.exec(d.label) })).filter((d) => d.id && d.m).sort((a, b) => a.m[1] - b.m[1]);
+    if (!rear.length) return s;
+    const id = rear[0].id;
+    if (s.getVideoTracks()[0].getSettings().deviceId === id) {
+      if (S.main !== id) {
+        S.main = id;
+        save();
+      }
+      return s;
+    }
+    s.getTracks().forEach((t) => t.stop());
+    try {
+      s = await navigator.mediaDevices.getUserMedia({ video: __spreadValues({ deviceId: { exact: id } }, size), audio: false });
+      S.main = id;
+      save();
+      return s;
+    } catch (e) {
+      return navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    }
+  } catch (e) {
+    return s;
+  }
+}
 function openCam() {
   if (live()) return Promise.resolve();
   if (!opening) opening = (async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("tidak didukung");
     const size = { width: { ideal: 1920 }, height: { ideal: 1080 } }, back = { facingMode: { ideal: "environment" } };
     const tries = [__spreadValues(__spreadValues({}, back), size), back, true];
+    if (S.main) tries.unshift(__spreadValues({ deviceId: { exact: S.main } }, size));
     let s = null, err = null;
     for (const video of tries) {
       try {
@@ -479,16 +507,16 @@ function openCam() {
       }
     }
     if (!s) throw err;
+    s = await useMain(s, size);
     stream = s;
     vid.srcObject = s;
-    
     const tr = s.getVideoTracks()[0];
     try {
       const c = tr.getCapabilities ? tr.getCapabilities() : {};
-      const adv = {};
-      if (c.focusMode && c.focusMode.includes("continuous")) adv.focusMode = "continuous";
-      if (c.zoom && c.zoom.max >= 1.5 && c.zoom.min <= 1.5) adv.zoom = 1.5;
-      if (Object.keys(adv).length) tr.applyConstraints({ advanced: [adv] }).catch(() => {
+      const adv = [];
+      if (c.focusMode && c.focusMode.includes("continuous")) adv.push({ focusMode: "continuous" });
+      if (c.zoom && c.zoom.max >= 1.5 && c.zoom.min <= 1.5) adv.push({ zoom: 1.5 });
+      if (adv.length) tr.applyConstraints({ advanced: adv }).catch(() => {
       });
     } catch (e) {
     }
@@ -526,10 +554,21 @@ function closeCam(byUser) {
   else restIdle();
 }
 // Bunyi "tit" saat scan berhasil: nada 1500 Hz, 0,13 detik
+// iPhone mematikan mesin suara diam-diam setelah lama tidak dipakai (statusnya tetap "running" padahal bisu).
+// Karena itu mesin suara dibuat baru setiap ikon kamera diketuk, dan diperiksa lagi saat berbunyi.
 let actx = null;
-function readySound() { // harus dipanggil dari ketukan, kalau tidak HP memblokir suara
+function newSound() {
+  const old = actx;
+  actx = null;
+  if (old) setTimeout(() => {
+    try {
+      old.close().catch(() => {
+      });
+    } catch (e) {
+    }
+  }, 400);
   try {
-    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    actx = new (window.AudioContext || window.webkitAudioContext)();
     if (actx.state !== "running") actx.resume().catch(() => {
     });
   } catch (e) {
@@ -548,12 +587,20 @@ function tone(ctx, t) {
   o.start(t);
   o.stop(t + 0.14);
 }
-function beep() {
+function beep(again) {
+  const c = actx;
+  if (!c) return;
   try {
-    if (!actx) return;
-    if (actx.state === "running") tone(actx, actx.currentTime);
-    else actx.resume().then(() => tone(actx, actx.currentTime)).catch(() => {
+    if (c.state !== "running") c.resume().catch(() => {
     });
+    const t = c.currentTime;
+    tone(c, t);
+    setTimeout(() => {
+      // waktu tidak berjalan = bisu: ganti mesin suara lalu bunyikan sekali lagi
+      if (c.currentTime > t || again) return;
+      if (c === actx) newSound();
+      beep(true);
+    }, 150);
   } catch (e) {
   }
 }
@@ -581,9 +628,11 @@ function grab() {
 }
 const half = document.createElement("canvas"), hx = half.getContext("2d", { willReadFrequently: true });
 // Android: pembaca bawaan (sering lambat) jalan di samping, tidak ditunggu. Siapa yang lebih dulu membaca, itu yang dipakai.
-let natBusy = false, natHit = null;
+let natAt = 0, natBusy = false, natHit = null;
 function askNative() {
-  if (!det || natBusy) return;
+  const now = performance.now();
+  if (!det || natBusy || now - natAt < 150) return;
+  natAt = now;
   natBusy = true;
   const me = seq;
   det.detect(cv).then((r) => {
@@ -594,17 +643,29 @@ function askNative() {
     natBusy = false;
   });
 }
+let cost = 0, slow = false;
 async function decode(n) {
-  askNative();
   let r = null;
+  const t0 = performance.now();
   if (wasm) {
-    // Setiap gambar dicoba dua cara: cepat untuk SKU/label rak, lalu penuh untuk barcode kemasan
-    half.width = cv.width >> 1;
-    half.height = cv.height >> 1;
-    hx.drawImage(cv, 0, 0, half.width, half.height);
-    r = await zx(hx.getImageData(0, 0, half.width, half.height), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: n % 2 === 1, tryRotate: n % 2 === 1 }));
-    if (!r) r = await zx(cx.getImageData(0, 0, cv.width, cv.height), Object.assign({}, ZX, { tryHarder: n % 2 === 1, tryRotate: n % 2 === 1 }));
+    const hard = (slow ? n >> 1 : n) % 2 === 1;
+    // 1. Jalur garis merah saja, resolusi penuh: paling ringan, semua jenis barcode
+    const y = Math.round(cv.height * 0.33), h2 = Math.round(cv.height * 0.34);
+    r = await zx(cx.getImageData(0, y, cv.width, h2), Object.assign({}, ZX, { tryHarder: false, tryRotate: false }));
+    // 2. Belum ketemu: seluruh kotak. HP lambat mengerjakan bergantian supaya gambar berikutnya tidak tertunda
+    if (!r && (!slow || n % 2 === 0)) {
+      half.width = cv.width >> 1;
+      half.height = cv.height >> 1;
+      hx.drawImage(cv, 0, 0, half.width, half.height);
+      r = await zx(hx.getImageData(0, 0, half.width, half.height), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: hard, tryRotate: hard }));
+    }
+    if (!r && (!slow || n % 2 === 1)) r = await zx(cx.getImageData(0, 0, cv.width, cv.height), Object.assign({}, ZX, { tryHarder: hard, tryRotate: hard }));
+    if (!r) {
+      cost = cost * 0.7 + (performance.now() - t0) * 0.3;
+      slow = cost > (slow ? 18 : 40);
+    }
   }
+  if (!r) askNative();
   if (!r && natHit) {
     r = natHit;
     natHit = null;
@@ -674,7 +735,7 @@ async function scan(id) {
   }
 }
 document.querySelectorAll("[data-cam]").forEach((b) => b.onclick = () => {
-  readySound();
+  newSound();
   scan(b.dataset.cam);
 });
 $("#cam-x").onclick = () => closeCam(true);

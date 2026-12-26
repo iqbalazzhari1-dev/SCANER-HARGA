@@ -119,7 +119,7 @@ html.camon,html.camon body{background:#000}
 <label for="p-name">Nama (ID perangkat) :</label>
 <div class="fld"><input id="p-name" autocomplete="off" placeholder="Ex : GK4006"></div>
 <p class="hint">Nama ini ditambahkan di awal nama file TXT. Isi file hanya berisi hasil scan.</p>
-<p class="hint" id="ver">Versi 24</p>
+<p class="hint" id="ver">Versi 25</p>
 <div class="list"></div>
 <div class="foot"><button class="up" id="p-save">SIMPAN</button></div>
 </section>
@@ -214,7 +214,7 @@ function show(v) {
   }
   if (v === "set") {
     $("#p-name").value = S.name || "";
-    $("#ver").textContent = "Versi 24" + (reads ? ", rata-rata " + Math.round(perFrame) + " ms per gambar" : "");
+    $("#ver").textContent = "Versi 25" + (reads ? ", rata-rata " + Math.round(perFrame) + " ms per gambar" : "");
   }
   if (v === "stock" || v === "rec") prewarm();
   else stopCam();
@@ -754,15 +754,28 @@ async function decode(n) {
     const W = cv.width, H = cv.height, all = cx.getImageData(0, 0, W, H);
     const y = Math.round(H * 0.33), h2 = Math.round(H * 0.34);
     const mid = new ImageData(all.data.slice(y * W * 4, (y + h2) * W * 4), W, h2);
-    r = await zx(mid, Object.assign({}, ZX, { tryHarder: false, tryRotate: false }));
+    longHit = null;
+    // label rak: begitu barcode panjangnya ketemu, SKU di bawahnya langsung dibaca
+    const label = () => {
+      if (r || !longHit || !target || target.endsWith("shelf")) return;
+      longLabel = true;
+      const q = LABEL(all, longHit.pos, longHit.code);
+      longHit = null;
+      if (q) r = { text: q.text, format: "label", need: q.ean ? 2 : 3 };
+    };
+    r = await zx(mid, Object.assign({}, ZX, { tryHarder: false, tryRotate: false }), y);
+    label();
     // 2. Dipertajam seluruh kotak, supaya barcode yang tidak pas di garis merah pun langsung terbaca
     if (!r) {
-      r = await zx(sharpen(slow && n % 2 === 0 ? mid : all), Object.assign({}, ZX, { formats: ["Code128", "Code39"], tryHarder: true, tryRotate: false }));
+      const part = slow && n % 2 === 0;
+      r = await zx(sharpen(part ? mid : all), Object.assign({}, ZX, { formats: ["Code128", "Code39"], tryHarder: true, tryRotate: false }), part ? y : 0);
       if (r) r.soft = true;
+      label();
     }
     // 3. Belum ketemu: gambar asli. HP lambat mengerjakan bergantian supaya gambar berikutnya tidak tertunda
-    if (!r && (!slow || n % 2 === 0)) r = await zx(halve(all), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: hard, tryRotate: hard }));
+    if (!r && (!slow || n % 2 === 0)) r = await zx(halve(all), Object.assign({}, ZX, { formats: ["Code128", "QRCode", "DataMatrix"], tryHarder: hard, tryRotate: hard }), 0, 2);
     if (!r && (!slow || n % 2 === 1)) r = await zx(all, Object.assign({}, ZX, { tryHarder: hard, tryRotate: hard }));
+    label();
     if (!r) {
       cost = cost * 0.7 + (performance.now() - t0) * 0.3;
       slow = cost > (slow ? 18 : 40);
@@ -775,20 +788,138 @@ async function decode(n) {
   }
   return r;
 }
-let longSeen = 0;
-function pick(list) {
+/* ---------- Label harga rak ----------
+   Barcode label rak berisi nomor panjang, sedangkan SKU-nya hanya tulisan di bawah barcode.
+   Tulisan itu dibaca dengan mencocokkan bentuk tiap angka ke contoh huruf printer label (TPL). */
+const LABEL = (() => {
+function rectify(g, W, H, pos, mod) {
+  const a = pos.bottomLeft, b = pos.bottomRight, dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy);
+  if (L < 120) return null;
+  const S = 3.5, m = L / mod, ux = dx / L * m, uy = dy / L * m;
+  let vx = -uy, vy = ux; // ke bawah, tegak lurus barcode
+  const X0 = -8, w = Math.round(214 * S), h = Math.round(74 * S), o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const mx = x / S + X0, my = y / S, px = a.x + mx * ux + my * vx, py = a.y + mx * uy + my * vy, ix = Math.floor(px), iy = Math.floor(py);
+    if (ix < 0 || iy < 0 || ix >= W - 1 || iy >= H - 1) { o[y * w + x] = -1; continue; }
+    const fx = px - ix, fy = py - iy, i = iy * W + ix;
+    o[y * w + x] = (g[i] * (1 - fx) + g[i + 1] * fx) * (1 - fy) + (g[i + W] * (1 - fx) + g[i + W + 1] * fx) * fy;
+  }
+  return { o, w, h, S, X0 };
+}
+// satu baris tulisan: cari tinggi, lalu kisi huruf berjarak tetap
+function line(R, y0, xa, xb, n) {
+  const { o, w, S, X0 } = R, A = Math.round((xa - X0) * S), B = Math.min(w, Math.round((xb - X0) * S)), Y1 = Math.min(R.h, y0 + Math.round(21 * S)), hh = Y1 - y0, ww = B - A;
+  if (hh < 30 || ww < 60) return null;
+  let bg = [], q = new Float32Array(ww * hh);
+  for (let y = 0; y < hh; y += 2) for (let x = 0; x < ww; x += 3) bg.push(o[(y0 + y) * w + A + x]);
+  bg.sort((p, r) => p - r);
+  const hi = bg[Math.floor(bg.length * .85)], lo = bg[Math.floor(bg.length * .03)];
+  if (lo < 0 || hi - lo < 35) return null;
+  for (let y = 0; y < hh; y++) for (let x = 0; x < ww; x++) q[y * ww + x] = Math.max(0, Math.min(1, (hi - 8 - o[(y0 + y) * w + A + x]) / (hi - 8 - lo)));
+  const row = new Float32Array(hh);
+  for (let y = 0; y < hh; y++) { let s = 0; for (let x = 0; x < ww; x++) s += q[y * ww + x]; row[y] = s; }
+  const mr = Math.max(...row), th = mr * .22;
+  let best = null;
+  for (let y = 0; y < hh;) { if (row[y] <= th) { y++; continue; } let e = y; while (e < hh && row[e] > th) e++; if (e - y > 6.5 * S && e - y < 14 * S && e < hh) { best = [y, e]; break; } y = e + 1; }
+  if (!best) return null;
+  const [ta, tb] = best, col = new Float32Array(ww + 1);
+  for (let x = 0; x < ww; x++) { let s = 0; for (let y = ta; y < tb; y++) s += q[y * ww + x]; col[x] = s / (tb - ta); }
+  let fit = null;
+  for (let p = 7.2 * S; p <= 8.3 * S; p += .12 * S) for (let x0 = 0; x0 + p * n < ww + 2; x0 += 1) {
+    let gap = 0, ink = 0; for (let k = 0; k <= n; k++) { const c = Math.round(x0 + p * k); gap += (col[c] || 0) + .5 * ((col[c - 1] || 0) + (col[c + 1] || 0)); }
+    let mn = 9; for (let k = 0; k < n; k++) { let s = 0; for (let x = Math.round(x0 + p * k); x < x0 + p * (k + 1); x++) s += col[x] || 0; mn = Math.min(mn, s); ink += s; }
+    if (mn < .09 * p) continue; // sel kosong
+    let out = 0; for (let x = Math.round(x0 - p * .8); x < x0 - 2; x++) out += col[x] || 0; for (let x = Math.round(x0 + p * n + 2); x < x0 + p * (n + .8); x++) out += col[x] || 0;
+    const sc = gap + out * .5; if (!fit || sc < fit.sc) fit = { sc, p, x0 };
+  }
+  if (!fit || fit.sc > n * .55) return null;
+  const cells = [];
+  for (let k = 0; k < n; k++) {
+    const c = new Float32Array(CW * CH);
+    for (let y = 0; y < CH; y++) for (let x = 0; x < CW; x++) {
+      const px = fit.x0 + fit.p * (k + (x + .5) / CW) - .5, py = ta + (tb - ta) * (y + .5) / CH - .5, ix = Math.max(0, Math.min(ww - 2, Math.floor(px))), iy = Math.max(0, Math.min(hh - 2, Math.floor(py))), fx = px - ix, fy = py - iy, i = iy * ww + ix;
+      c[y * CW + x] = (q[i] * (1 - fx) + q[i + 1] * fx) * (1 - fy) + (q[i + ww] * (1 - fx) + q[i + ww + 1] * fx) * fy;
+    }
+    cells.push(c);
+  }
+  return cells;
+}
+const CW = 14, CH = 20;
+function barsEnd(R, mod) {
+  const { o, w, h, S, X0 } = R, A = Math.round((2 - X0) * S), B = Math.round((mod - 2 - X0) * S);
+  let ref = 0, low = 0;
+  for (let y = 0; y < h; y++) { let e = 0; for (let x = A; x < B; x++) e += Math.abs(o[y * w + x + 2] - o[y * w + x]); if (y < 3) { ref = Math.max(ref, e); continue; } if (e < ref * .5) { if (++low >= 3) return y - 3; } else low = 0; }
+  return -1;
+}
+function ncc(c, t) { // geser sedikit supaya tahan miring
+  let best = -1;
+  for (let sy = -1; sy <= 1; sy++) for (let sx = -1; sx <= 1; sx++) {
+    let n = 0, a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+    for (let y = 1; y < CH - 1; y++) for (let x = 1; x < CW - 1; x++) { const p = c[(y + sy) * CW + x + sx], q = t[y * CW + x]; n++; a += p; b += q; aa += p * p; bb += q * q; ab += p * q; }
+    const d = Math.sqrt((aa - a * a / n) * (bb - b * b / n)), r = d ? (ab - a * b / n) / d : 0; if (r > best) best = r;
+  }
+  return best;
+}
+function readCells(cells, T) {
+  let s = '', mn = 1, mg = 1;
+  for (const c of cells) { const r = T.map((t, i) => [ncc(c, t), i]).sort((a, b) => b[0] - a[0]); s += r[0][1]; mn = Math.min(mn, r[0][0]); mg = Math.min(mg, r[0][0] - r[1][0]); }
+  return { s, mn, mg };
+}
+// Barcode dibaca sepanjang garis mendatar, jadi kemiringan label dicari sendiri: arah di mana batang-batangnya lurus
+function straighten(g, W, H, pos) {
+  const A = { x: (pos.topLeft.x + pos.bottomLeft.x) / 2, y: (pos.topLeft.y + pos.bottomLeft.y) / 2 }, B = { x: (pos.topRight.x + pos.bottomRight.x) / 2, y: (pos.topRight.y + pos.bottomRight.y) / 2 };
+  const dx = B.x - A.x, dy = B.y - A.y, L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L, N = 160;
+  if (L < 120) return null;
+  const at = (x, y) => { const ix = x | 0, iy = y | 0; if (ix < 0 || iy < 0 || ix >= W - 1 || iy >= H - 1) return -1; const fx = x - ix, i = iy * W + ix; return g[i] * (1 - fx) + g[i + 1] * fx; };
+  const base = []; for (let k = 0; k <= N; k++) base.push(at(A.x + dx * k / N, A.y + dy * k / N));
+  const cost = (deg) => { const r = deg * Math.PI / 180, c = Math.cos(r), n = Math.sin(r), vx = -uy * c - ux * n, vy = ux * c - uy * n; let s = 0, m = 0; for (const o of [-.05, -.03, .03, .05]) for (let k = 0; k <= N; k++) { const v = at(A.x + dx * k / N + vx * o * L, A.y + dy * k / N + vy * o * L); if (v >= 0) { s += Math.abs(v - base[k]); m++; } } return m > N ? s / m : 1e9; };
+  let best = 0, bc = 1e9;
+  for (let d = -16; d <= 16; d += 1) { const c = cost(d); if (c < bc) { bc = c; best = d; } }
+  for (const d of [best - .5, best + .5]) { const c = cost(d); if (c < bc) { bc = c; best = d; } }
+  const r = best * Math.PI / 180, c = Math.cos(r), n = Math.sin(r), nx = ux * c - uy * n, ny = uy * c + ux * n, w = L * c;
+  return { bottomLeft: A, bottomRight: { x: A.x + nx * w, y: A.y + ny * w } };
+}
+const MODS = { 13: 123, 12: 101, 14: 112 };
+function cellsOf(g, W, H, pos, len) {
+  const mod = MODS[len]; if (!mod) return null;
+  const p = straighten(g, W, H, pos), R = p && rectify(g, W, H, p, mod); if (!R) return null;
+  const y = barsEnd(R, mod); if (y < 0) return null;
+  return { sku: line(R, y, -5, 66, 7), ean: line(R, y, 70, 205, len) };
+}
+
+  const TPL = ["0018hjjjjid300018luuuuuupd2004jvxvttuwvo911arxvngfirwuh34jwwm9436gswp85oxra21116jwtc5pxm410002cvuc5pxl300001auuc5oxl200001auvc5oxl200001auvc5oxl200000auvc5oxl300000auvd5oxm300001auvd5oxn410001cvvd5nxrb31114iwvc4ivwm9446fsyr91aqxumedirxwj404juwuqqtxxrb1019lssrtuvrf30002ahijkkkf500", "0000028dc7100000003akqpf30000002altwuj41000029luxywj3111016ktwxywk3111118nsqtyxk4111115ceenxxk4111112347lxxk4111111125lxxl4111111115lxxl4111100114kxxl4111100114lxxl4111110115lxxl4111111126lxxl521111125anxxn95311115ektyysje72112bpvxyyxupc3112dswwxxxwsd2112anrrrsrrna20115ceefffec51", "002bloonomg72002aowwwvwwsi7118nxyvsstwxtg43iwyvkdcgpxxq96nxvk6225gvyuc6jrk71002cuyvc38b610014ixzuc11110003etzyq91000002dsyyse3100002bqyytf4110002apyzuh51110019oyzvj51111017mxzxl71001117lwzxn82111116kwzzrd5443322gvzzyrjhhihe55pyzzzxwwwwvq97ryzzzzzzyyys96pwwwwwwwvvvp83eijjiiiiiiie3", "0016ceeeea4000017hpqqrqlb30016hrvvvvvtlb303frvvuuuvvtk816iqojhhiltwqb14bea6667cowsc224432235drxra11111138dnwwl6110001alqvytg4110002grvxyvj7210112dmprvxrg51111269aenvwo9224322235dpxrb39ea422227jvsc6iqlc6556bnwsb6kutnihhinvxqa4epvwuuuvwxuj616gqvwwwwwtk82116goqqqqpi8200016adddcb7200", "0000039deeb50000002alrsrnb1000005iuxxxrd210001bqyyyyud210005iwxswyud21001bqxrktyud21014ivvjesyud2101aqxqccryue2114hvwj8bryue212apxse7csyvf315gvysifkwzxla39nyzxvuwzzzum8aqyyyyyyzzzxqaaovxxxxyzzzxpa8gkmmlmqwzyrh74455556cqyvh6311111128pxte3200111118owte2100000017krnb21000001139ca411", "37bccccccccb515dlnnnnmmlljb26htvvvuuuttsh36ivwuttsssrqh36jwuolllllkkd36jwrgcccddcb715jwqc8abcc96305kwshehiiif9415kxvonqsssph935kxxutuuuvupg64juvsppppqtuob3foomigghiputf29ggc76669itvh1599644446ftvh27cb987779htvg3bjjfedddgnvte3corpooonottoc28jqttttstsog713ajpqqqqpng82013ahjjjjif820", "0017fhhhhgb410017jrssssrnc3004hswwwwwvum9119pwxwuuuuvrd23huyvnhhhkqpb14lxwnc7779ed515nxse9abb975205nxrhinookd7215nxvrtvvvtph725nxyxxwwwxwrh55nyyyuqprvyxqa5nyyujcbenwyud5nyyo9435fuyvd5mxxm7324duyvd5lwxpc668jwyud4gtxvnhgksyysc29owxvutvxyvm814grvwwwwxvnc3117iqsssssnc410027eghghgb410", "28bcbbbbcccca44fnooooooonnka5kuvvvvvvvvvsf5jtuuuuuvxxxvh3cjkkkklovyxtg2588899ahtyvoc12232335gtxrg711111226kwxn9311111228oxvj531111123csxse422111124ivxn8222111128nxvj511211113csxse311211113gvyp8111211114jxwk5111211117nxue311111112bqxra211111112druo8111111112cnql82111011117ghe73111", "00137bccb73100014dmqrrqle51002cpvwwvwvqd3016kvvqnmqvvl712aqwoc87cowrb13csvj7447jvtc23brxqe88epxsb227kvxsppsxwl7113dryyyyyyrd3125guzzyyyyuh512bqyyvstvyyqb26ivzsgbbhryvj5aoywj7337hvyp9bqyvg5335fvyrabqyxna55amxyr98kwyvniinvzxl64cqxyywwxyysd326iswxxxxwsj71127fmsttsnf82101149dfed94211", "0018ikkkkjd410017ltuuuuupe4003iuxxxwxxvpd319qxywtsuwxvn82hvywngeirxxtc4mxyqb446hvyuc4nxxl6223cuyvd4nxyn8324fvyvd3kwyticaeqyzvd2csxxtqqsxzzvd16lvxxxxxxyyvd13bmsvwwvssxvd1249gnppleivwd156469aa85evvd3ega655557jwuc4iqngefeejtxp93frutstttuwrf317iswxxxxwsg41017jsuuuurh5100028gjjjjf6100"].map((t) => Float32Array.from(t, (c) => parseInt(c, 36) / 35));
+  // SKU 7 angka, atau null kalau tidak yakin. ean = nomor panjang di sebelahnya juga terbaca dan cocok dengan barcodenya
+  return (im, pos, code) => {
+    const W = im.width, H = im.height, d = im.data, g = new Uint8Array(W * H);
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29 >> 8;
+    const c = cellsOf(g, W, H, pos, code.length);
+    if (!c || !c.sku) return null;
+    const k = readCells(c.sku, TPL);
+    if (k.mn < 0.7 || k.mg < 0.05) return null;
+    return { text: k.s, ean: !!c.ean && readCells(c.ean, TPL).s === code };
+  };
+})();
+let longSeen = 0, longHit = null, longLabel = false;
+function pick(list, dy = 0, k = 1) {
   let long = false;
   for (const x of list) {
     const text = clean(x.text);
     if (!text) continue;
-    if (isLong(text)) long = true;
+    if (isLong(text)) {
+      long = true;
+      if (x.format === "Code128" && x.position) {
+        const q = {};
+        for (const c of ["topLeft", "topRight", "bottomLeft", "bottomRight"]) q[c] = { x: x.position[c].x * k, y: x.position[c].y * k + dy };
+        longHit = { pos: q, code: text };
+      }
+    }
     else if (!/^(ean|upc)/i.test(x.format)) return { text, format: x.format };
   }
   if (long) longSeen++;
   return null;
 }
-async function zx(img, opt) {
-  return pick((await ZXingWASM.readBarcodes(img, opt)).filter((x) => x.isValid && x.text));
+async function zx(img, opt, dy, k) {
+  return pick((await ZXingWASM.readBarcodes(img, opt)).filter((x) => x.isValid && x.text), dy, k);
 }
 const nextFrame = () => new Promise((r) => {
   const t = setTimeout(r, 120), go = () => {
@@ -827,6 +958,7 @@ async function scan(id) {
   natHit = null;
   lastT = 0;
   longSeen = 0;
+  longLabel = false;
   while (me === seq) {
     if (vid.readyState >= 2 && vid.videoWidth) {
       let r = null;
@@ -838,7 +970,7 @@ async function scan(id) {
       if (me !== seq) return;
       if (longSeen >= 6) {
         longSeen = 0;
-        p.textContent = id.endsWith("shelf") ? "Itu barcode barang. Arahkan ke barcode rak" : "Barcode panjang dilewati. Arahkan ke stiker SKU, atau tutup lalu ketik SKU-nya";
+        p.textContent = id.endsWith("shelf") ? "Itu barcode barang. Arahkan ke barcode rak" : longLabel ? "Pastikan angka SKU di bawah barcode terlihat jelas di dalam kotak" : "Barcode panjang dilewati. Arahkan ke stiker SKU, atau tutup lalu ketik SKU-nya";
       }
       const v = r && r.text ? r.text.trim() : "";
       if (v) {
@@ -846,7 +978,7 @@ async function scan(id) {
         same = v === last ? same + 1 : 1;
         last = v;
         // barcode kemasan dari gambar buram: satu kali baca tambahan supaya tetap akurat
-        if (same >= need(r.format) + (soft && /^(ean|upc)/i.test(r.format) ? 1 : 0)) {
+        if (same >= (r.need || need(r.format)) + (soft && /^(ean|upc)/i.test(r.format) ? 1 : 0)) {
           closeCam();
           deliver(id, v);
           return;

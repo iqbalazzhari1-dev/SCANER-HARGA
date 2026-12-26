@@ -119,7 +119,7 @@ html.camon,html.camon body{background:#000}
 <label for="p-name">Nama (ID perangkat) :</label>
 <div class="fld"><input id="p-name" autocomplete="off" placeholder="Ex : GK4006"></div>
 <p class="hint">Nama ini ditambahkan di awal nama file TXT. Isi file hanya berisi hasil scan.</p>
-<p class="hint" id="ver">Versi 23</p>
+<p class="hint" id="ver">Versi 24</p>
 <div class="list"></div>
 <div class="foot"><button class="up" id="p-save">SIMPAN</button></div>
 </section>
@@ -214,7 +214,7 @@ function show(v) {
   }
   if (v === "set") {
     $("#p-name").value = S.name || "";
-    $("#ver").textContent = "Versi 23" + (reads ? ", rata-rata " + Math.round(perFrame) + " ms per gambar" : "");
+    $("#ver").textContent = "Versi 24" + (reads ? ", rata-rata " + Math.round(perFrame) + " ms per gambar" : "");
   }
   if (v === "stock" || v === "rec") prewarm();
   else stopCam();
@@ -613,7 +613,8 @@ function readySound() {
           a.pause();
           a.currentTime = 0;
         }
-        a.muted = false;
+        // suara dibuka belakangan, supaya tidak ada bunyi kecil saat ikon kamera diketuk
+        setTimeout(() => a.muted = false, beeping ? 0 : 200);
       }).catch(() => {
         a.muted = false;
       });
@@ -912,11 +913,25 @@ $("#cam-in").onchange = async (e) => {
   closeCam();
   deliver(id, t.trim());
 };
+try { // setelah memuat versi baru, kembali ke halaman yang tadi dibuka
+  const v = sessionStorage.getItem("view");
+  sessionStorage.removeItem("view");
+  if (v === "stock" || v === "rec") show(v);
+} catch (e) {
+}
 if ("serviceWorker" in navigator) {
   const had = !!navigator.serviceWorker.controller;
   let fresh = false;
+  // Aman dimuat ulang: kamera tertutup, jendela salin tertutup, tidak ada isian yang belum disimpan
+  const calm = () => !target && $("#out").hidden && view !== "set" && !$("#s-code").value && !$("#s-qty").value && !$("#r-code").value;
+  let back = 0;
   const renew = () => {
-    if (fresh && view === "menu") location.reload();
+    if (!fresh || view !== "menu" && !(calm() && Date.now() - back < 5e3)) return;
+    try {
+      sessionStorage.setItem("view", view);
+    } catch (e) {
+    }
+    location.reload();
   };
   // Ada versi baru: muat ulang sekali, hanya saat di Menu supaya pekerjaan tidak terganggu
   navigator.serviceWorker.addEventListener("controllerchange", () => {
@@ -927,7 +942,10 @@ if ("serviceWorker" in navigator) {
   $("#back").addEventListener("click", renew);
   addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((g) => {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) g.update().catch(() => {
+      if (document.hidden) return;
+      back = Date.now();
+      renew();
+      g.update().catch(() => {
       });
     });
   }).catch(() => {
